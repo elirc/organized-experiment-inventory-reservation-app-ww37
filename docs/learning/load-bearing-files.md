@@ -62,3 +62,45 @@
 - What it calls: `src/lib/middleware/withAuth.ts`, `src/lib/validation/reservationSchemas.ts`, and `src/services/reservationService.ts`.
 - What would break or become insecure if it were wrong: Double releases, missing audit trails, or unauthorized reservation edits.
 - What a junior engineer would likely miswrite here: Treating a state transition like a simple update.
+- Note: The route reads `params.reservationId` synchronously (`:22`). See the `params` note in `docs/architecture/request-lifecycle.md`.
+
+---
+
+## Line anchors and verified behavior for the files above
+
+| File | Key lines | Verified behavior |
+|---|---|---|
+| `src/lib/middleware/withAuth.ts` | 401 `:26-28`; role gate `:31-33`; catch `:36-38` | 401 happens before the `try`; role failures and handler errors share `toErrorResponse()` |
+| `src/services/reservationService.ts` | `createHold` `:46-86`; `releaseHold` `:88-135` | *(run)* concurrent holds oversell; concurrent releases both succeed or lose a decrement; status checked before ownership |
+| `src/services/inventoryService.ts` | `adjustStock` `:89-124`; `updateItem` `:66-87` | *(run)* `updateItem` erases fields the caller did not send; `adjustStock` drops `reason`; duplicate SKUs accepted |
+| `src/services/alertService.ts` | sync `:23-65` | *(run)* concurrent syncs create duplicate open alerts; the cleared message still says "below" |
+| `src/repositories/inMemoryInventoryRepository.ts` | clones `:22-32`; `updateItem` spread `:90-94`; singleton `:217` | the spread copies `undefined` values over stored ones; state is per process |
+| `src/lib/validation/reservationSchemas.ts` | `createHoldSchema` `:10-16`; `releaseReservationSchema` `:18-22` | strict; quantity coerced, integer, positive |
+| `src/lib/validation/itemSchemas.ts` | `:10-39` | strict; `adjustStockSchema.reason` required (`:37`) but unused downstream |
+| `src/components/dashboard/inventory-workbench.tsx` | headers `:39-46`; `loadData` `:100-123` | a viewer's dashboard is emptied by the alerts 403 |
+
+## `src/lib/auth/session.ts`
+- What it does: turns `x-user-id`, `x-user-name`, and `x-user-role` into a `Session`, or returns `null` (`:16-30`).
+- What calls it: `src/lib/middleware/withAuth.ts:24`.
+- What it calls: `isUserRole()` from `src/lib/auth/roles.ts`.
+- What would break or become insecure if it were wrong: it is already insecure by design. Any caller can claim any role *(run)*. It is load-bearing because it is the single place a real session adapter would plug in.
+- What a junior engineer would likely miswrite here: accepting a role header case-insensitively, or defaulting a missing role to `viewer` rather than rejecting the request.
+
+## `src/domain/inventory.ts`
+- What it does: entity types plus `getAvailableQuantity()` and `isItemLowStock()` (`:54-60`).
+- What calls it: all three services, the repository, the seed, and the workbench (types).
+- What it calls: nothing.
+- What would break if it were wrong: every stock decision. Changing `<=` to `<` at `:59` would silently change which items alert, including `BREAD-SD` in the seed, which sits exactly at its reorder point.
+- What a junior engineer would likely miswrite here: storing `availableQuantity` on the item. The alert entity does store a snapshot copy (`:46`).
+
+## `src/data/seed.ts`
+- What it does: builds 3 items, 1 active reservation, and 1 open alert with fresh UUIDs on every call (`:22-96`).
+- What calls it: the `InMemoryInventoryRepository` constructor default (`inMemoryInventoryRepository.ts:41`) and the tests.
+- What would break if it were wrong: the initial dashboard state, and any test that looks items up by SKU. Today it is inconsistent: `BREAD-SD` is low but has no alert *(run)*.
+- What a junior engineer would likely miswrite here: exactly the mistake its header warns about at `:5`.
+
+## `src/lib/http/api.ts`
+- What it does: `jsonOk()`, `jsonError()`, and `toErrorResponse()` (`:12-41`).
+- What calls it: every route (`jsonOk`) and `withAuth.ts` (`jsonError`, `toErrorResponse`).
+- What would break if it were wrong: every error contract the client relies on. `fetchJson()` reads `error.message` (`inventory-workbench.tsx:60`).
+- Verified behavior: `ZodError` → 400 (not 422); unknown errors, including `SyntaxError` from bad JSON → 500.
